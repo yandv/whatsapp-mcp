@@ -50,3 +50,38 @@ func buildQuotedMessage(m storedMedia) *waProto.Message {
 	}
 	return quoted
 }
+
+// extractQuote returns the id and the sender (user part, like the sender column) of the message that msg replies to.
+func extractQuote(msg *waProto.Message) (quotedID, quotedSender string) {
+	if msg == nil {
+		return "", ""
+	}
+	var info *waProto.ContextInfo
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		info = msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		info = msg.GetImageMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		info = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		info = msg.GetVideoMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		info = msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		info = msg.GetStickerMessage().GetContextInfo()
+	}
+	return info.GetStanzaID(), quotedSenderUser(info.GetParticipant())
+}
+
+// quotedSenderUser reduces a participant JID to its user part.
+func quotedSenderUser(participant string) string {
+	if participant == "" {
+		return ""
+	}
+	jid, err := types.ParseJID(participant)
+	if err != nil {
+		return participant
+	}
+	return jid.User
+}

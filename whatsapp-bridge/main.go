@@ -99,7 +99,34 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
+	for _, column := range []string{"quoted_id", "quoted_sender"} {
+		var exists int
+		if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = ?", column).Scan(&exists); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to inspect messages columns: %v", err)
+		}
+		if exists == 0 {
+			if _, err := db.Exec("ALTER TABLE messages ADD COLUMN " + column + " TEXT"); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("failed to add column %s: %v", column, err)
+			}
+		}
+	}
+
 	return &MessageStore{db: db}, nil
+}
+
+// StoreQuote records which message a stored message replied to. It runs after StoreMessage because that
+// INSERT OR REPLACE rewrites the whole row.
+func (store *MessageStore) StoreQuote(id, chatJID, quotedID, quotedSender string) error {
+	if quotedID == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"UPDATE messages SET quoted_id = ?, quoted_sender = ? WHERE id = ? AND chat_jid = ?",
+		quotedID, quotedSender, id, chatJID,
+	)
+	return err
 }
 
 // Close the database connection
@@ -379,8 +406,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		msg.Conversation = proto.String(message)
 	}
 
+	var quotedParticipantJID string
 	if replyTo != "" {
 		quote, err := quotedContext(client, recipientJID, replyTo)
+		if err == nil {
+			quotedParticipantJID = quote.GetParticipant()
+		}
 		if err != nil {
 			return false, fmt.Sprintf("Error building reply to %s: %v", replyTo, err)
 		}
@@ -416,6 +447,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 		if storeErr := sentMessageStore.StoreMessage(resp.ID, recipientJID.String(), sender, message, resp.Timestamp, true, "", "", "", nil, nil, nil, 0); storeErr != nil {
 			fmt.Printf("Warning: could not store sent message %s: %v\n", resp.ID, storeErr)
+		} else if replyTo != "" {
+			quotedSender := quotedSenderUser(quotedParticipantJID)
+			if storeErr := sentMessageStore.StoreQuote(resp.ID, recipientJID.String(), replyTo, quotedSender); storeErr != nil {
+				fmt.Printf("Warning: could not store quote of sent message %s: %v\n", resp.ID, storeErr)
+			}
 		}
 	}
 
@@ -565,6 +601,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileEncSHA256,
 		fileLength,
 	)
+
+	if err == nil {
+		quotedID, quotedSender := extractQuote(msg.Message)
+		err = messageStore.StoreQuote(msg.Info.ID, chatJID, quotedID, quotedSender)
+	}
 
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
@@ -1324,6 +1365,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileEncSHA256,
 					fileLength,
 				)
+				if err == nil {
+					quotedID, quotedSender := extractQuote(msg.Message.Message)
+					err = messageStore.StoreQuote(msgID, chatJID, quotedID, quotedSender)
+				}
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
